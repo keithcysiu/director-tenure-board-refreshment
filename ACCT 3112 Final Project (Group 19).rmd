@@ -1,0 +1,633 @@
+---
+title: "ACCT 3112 Final Project (Group 19)"
+author: "Chu Ngo Yeung (3036240010), Leung Tsz Hin (3036189113), Siu Chung Yin (3036080587)"
+date: "30/11/2026"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 4.5)
+library(tidyverse)
+library(DBI)
+library(RPostgres)
+library(dbplyr)
+library(dplyr)
+library(lubridate)
+library(stargazer)
+library(broom)
+library(knitr)
+```
+
+```{r connect, eval=FALSE, echo=FALSE}
+try(dbDisconnect(wrds), silent = TRUE)
+wrds <- dbConnect(
+  Postgres(),
+  host     = "wrds-pgdata.wharton.upenn.edu",
+  port     = 9737,
+  dbname   = "wrds",
+  sslmode  = "require",
+  user     = "",
+  password = rstudioapi::askForPassword("WRDS password")
+)
+dbGetQuery(wrds, "select 1 as ok")
+```
+
+***Director Tenure and Board Refreshment***
+
+For this topic, we will explore whether long-serving directors help or hurt the firm. Are boards with longer average tenure better advisors because of their experience, or weaker monitors because they become too close to management? How are director tenure and board turnover related to earnings quality and future stock returns?
+
+Data: ISS Directors (US), Compustat, CRSP.
+
+---
+
+***Data Sources***
+```{r extract, eval=FALSE}
+comp <- wrds %>%
+  tbl(in_schema("comp", "funda")) %>%
+  filter(
+    fyear >= 2007, fyear <= 2024,
+    indfmt == "INDL", datafmt == "STD", consol == "C", popsrc == "D"
+  ) %>%
+  select(
+    gvkey, iid, tic, datadate, fyear, cusip, sich,
+    at, act, che, lct, dlc, txp, dp, ib, oancf, oiadp, dltt, ppegt,
+    sale, rect
+  ) %>%
+  collect()
+link.table <- wrds %>%
+  tbl(in_schema("crsp", "ccmxpf_lnkhist")) %>%
+  filter(
+    linktype %in% c("LC", "LU", "LS"),
+    linkprim %in% c("C", "P")
+  ) %>%
+  select(any_of(c("gvkey", "lpermno", "permno", "linkdt", "linkenddt", "linkprim", "linktype"))) %>%
+  collect() %>%
+  rename(permno = any_of(c("permno", "lpermno")))
+msf <- wrds %>%
+  tbl(in_schema("crsp", "msf")) %>%
+  filter(date >= as.Date("2007-01-01"), date <= as.Date("2025-12-31")) %>%
+  select(permno, date, ret) %>%
+  collect()
+msi <- wrds %>%
+  tbl(in_schema("crsp", "msi")) %>%
+  filter(date >= as.Date("2007-01-01"), date <= as.Date("2025-12-31")) %>%
+  select(date, vwretd) %>%
+  collect()
+iss_dir <- wrds %>%
+  tbl(in_schema("risk_directors", "rmdirectors")) %>%
+  collect()
+
+saveRDS(comp, "comp_proj.rds")
+saveRDS(link.table, "link_table_proj.rds")
+saveRDS(msf, "msf_proj.rds")
+saveRDS(msi, "msi_proj.rds")
+saveRDS(iss_dir, "iss_dir_proj.rds")
+```
+
+---
+
+***Sample Construction***
+
+```{r}
+comp <- readRDS("comp_proj.rds")
+link.table <- readRDS("link_table_proj.rds")
+msf <- readRDS("msf_proj.rds")
+msi <- readRDS("msi_proj.rds")
+iss_dir <- readRDS("iss_dir_proj.rds")
+```
+
+This reproduces the group's board and earnings quality construction.
+
+```{r}
+dir_clean <- iss_dir %>%
+  mutate(
+    fyear = if_else(!is.na(year), as.integer(year), year(as.Date(meetingdate))),
+    dirsince_yr = as.integer(dirsince),
+    tenure_yrs = fyear - dirsince_yr,
+   is_audit = !is.na(audit_membership) &
+  !toupper(trimws(as.character(audit_membership))) %in% c("", "0", "N", "NO", "FALSE", "NA", "NONE")
+
+  ) %>%
+  filter(!is.na(fyear), !is.na(director_detail_id), !is.na(tenure_yrs), tenure_yrs >= 0) %>%
+  distinct(company_id, fyear, director_detail_id, .keep_all = TRUE)
+
+prior_roster <- dir_clean %>%
+  select(company_id, fyear, director_detail_id) %>%
+  mutate(next_fyear = fyear + 1L)
+
+next_roster <- dir_clean %>%
+  select(company_id, fyear, director_detail_id) %>%
+  mutate(prev_fyear = fyear - 1L)
+
+board_gov <- dir_clean %>%
+  left_join(
+    prior_roster %>% mutate(was_here = TRUE),
+    by = c("company_id" = "company_id", "fyear" = "next_fyear",
+           "director_detail_id" = "director_detail_id")
+  ) %>%
+  left_join(
+    next_roster %>% mutate(stays_next = TRUE),
+    by = c("company_id" = "company_id", "fyear" = "prev_fyear",
+           "director_detail_id" = "director_detail_id")
+  ) %>%
+  mutate(
+    is_new  = if_else(is.na(was_here), 1L, 0L),
+    is_exit = if_else(is.na(stays_next), 1L, 0L)
+  ) %>%
+  group_by(company_id, fyear) %>%
+  summarise(
+    cusip6 = first(substr(gsub("[^A-Za-z0-9]", "", as.character(cusip)), 1, 6)),
+    board_size = n(),
+    mean_tenure = mean(tenure_yrs, na.rm = TRUE),
+    median_tenure = median(tenure_yrs, na.rm = TRUE),
+    pct_entrenched = mean(tenure_yrs >= 15, na.rm = TRUE),
+    audit_tenure = mean(tenure_yrs[is_audit], na.rm = TRUE),
+    incoming_rate = mean(is_new, na.rm = TRUE),
+    departure_rate = mean(is_exit, na.rm = TRUE),
+    total_turnover = (sum(is_new) + sum(is_exit)) / (2 * n()),
+    .groups = "drop"
+  )
+```
+Board experience is measured by mean tenure, the share of directors with fifteen or more years of service, and audit committee tenure. Board refreshment is measured by the incoming rate, the departure rate, and total turnover, where a director counts as new if absent from the prior year's roster and as an exit if absent from the next year's roster.
+
+
+```{r}
+comp_eq <- comp %>%
+  mutate(
+    fyear = as.integer(fyear),
+    sic2 = substr(as.character(sich), 1, 2)
+  ) %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+    lag_at = lag(at),
+    tacc = (ib - oancf) / lag_at,
+    inv_at = 1 / lag_at,
+    d_rev_rec = ((sale - lag(sale)) - (rect - lag(rect))) / lag_at,
+    ppe_scaled = ppegt / lag_at,
+    roa = ib / lag_at,
+    leverage = (dltt + dlc) / at,
+    log_assets = log(at),
+    loss_firm = if_else(ib < 0, 1, 0)
+  ) %>%
+  ungroup() %>%
+  filter(
+    !is.na(tacc), !is.na(inv_at), !is.na(d_rev_rec), !is.na(ppe_scaled),
+    lag_at > 0, is.finite(tacc), abs(tacc) < 1
+  )
+
+comp_cusip6_map <- comp_eq %>%
+  mutate(cusip6 = substr(as.character(cusip), 1, 6)) %>%
+  select(gvkey, fyear, cusip6) %>%
+  distinct()
+
+board_gov_linked <- board_gov %>%
+  mutate(cusip6 = substr(as.character(cusip6), 1, 6)) %>%
+  inner_join(comp_cusip6_map, by = c("cusip6", "fyear")) %>%
+  filter(!is.na(gvkey))
+
+eq_panel <- comp_eq %>%
+  group_by(sic2, fyear) %>%
+  filter(n() >= 10) %>%
+  mutate(dacc = resid(lm(tacc ~ 0 + inv_at + d_rev_rec + ppe_scaled))) %>%
+  ungroup() %>%
+  mutate(abs_tacc = abs(tacc), abs_dacc = abs(dacc)) %>%
+  inner_join(board_gov_linked, by = c("gvkey", "fyear")) %>%
+  mutate(
+    tenure_quartile = ntile(mean_tenure, 4),
+    refresh_group = case_when(
+      total_turnover == 0 ~ "No Turnover (0%)",
+      total_turnover <= 0.15 ~ "Moderate Refreshment (0-15%)",
+      TRUE ~ "High Refreshment (>15%)"
+    )
+  )
+
+cat("Rows in eq_panel:", nrow(eq_panel), "\n")
+cat("Fiscal years in eq_panel:", n_distinct(eq_panel$fyear), "\n")
+cat("Rows with finite audit_tenure:", sum(is.finite(eq_panel$audit_tenure)), "\n")
+table(iss_dir$audit_membership, useNA = "ifany")
+
+```
+Discretionary accruals are the residuals from the Modified Jones regression of total accruals on the inverse of lagged assets, the change in revenue net of the change in receivables, and scaled gross PP&E. The regression is estimated within each two-digit SIC industry and fiscal year with at least ten firms. Absolute values capture both income-increasing and income-decreasing manipulation, so higher abs_dacc means lower earnings quality.
+
+\newpage
+
+***Regression Sample***
+```{r}
+winsor <- function(x) {
+  pmin(pmax(x, quantile(x, .01, na.rm = TRUE)), quantile(x, .99, na.rm = TRUE))
+}
+
+reg_data <- eq_panel %>%
+  filter(!is.na(abs_dacc), !is.na(abs_tacc), !is.na(mean_tenure),
+         !is.na(pct_entrenched), !is.na(total_turnover), !is.na(board_size),
+         !is.na(roa), !is.na(leverage), !is.na(log_assets), !is.na(loss_firm),
+         is.finite(roa), is.finite(leverage), is.finite(log_assets)) %>%
+  mutate(
+    across(c(abs_dacc, abs_tacc, roa, leverage, log_assets), winsor),
+    audit_tenure = if_else(is.finite(audit_tenure), audit_tenure, NA_real_)
+  )
+
+cat("Rows in reg_data:", nrow(reg_data), "\n")
+cat("Fiscal years:", n_distinct(reg_data$fyear), "\n")
+cat("Rows with audit_tenure:", sum(!is.na(reg_data$audit_tenure)), "\n")
+
+```
+Continuous variables are winsorized at the 1st and 99th percentiles so a small number of extreme firm-years do not drive the estimates. Firm-years without an audit committee tenure measure are dropped here so that all models use the same sample.
+
+---
+
+\newpage
+
+***Do Long-Tenured Boards Monitor Less Effectively?***
+
+Boards of directors are the main internal safeguard against poor financial reporting, but their effectiveness depends on both expertise and independence. Board tenure sits at the center of this trade-off. The monitoring hypothesis argues that long-serving directors grow too close to management, becoming less willing to challenge aggressive accounting choices. The opposing view is that experience improves oversight, because directors who know the firm well are better placed to spot reporting problems.
+
+This section tests the weaker-monitor prediction. We proxy for earnings management with the absolute value of discretionary accruals from the Modified Jones model, where higher values indicate lower earnings quality. If long-tenured boards monitor less effectively, absolute discretionary accruals should rise with mean board tenure, with the share of directors serving fifteen years or longer, and with audit committee tenure. A negative relationship would instead support the experience view.
+
+We test this with regressions that control for board turnover, board size, firm size, profitability, leverage, loss status, and fiscal year fixed effects, so that the results are not driven by firm characteristics or time trends.
+
+---
+
+***Main Regressions***
+
+To test the monitoring hypothesis while holding firm characteristics constant, we estimate three regression models. In every model, the dependent variable is a measure of earnings quality in which higher values indicate lower quality. The controls are board turnover, board size, firm size (log of total assets), profitability (ROA), leverage, and an indicator for loss-making firms. Fiscal year fixed effects absorb time trends and economy-wide shocks.
+
+Model 1 regresses absolute discretionary accruals on mean board tenure. Model 2 replaces mean tenure with the share of directors who have served fifteen years or longer, which captures deep entrenchment rather than the average. Model 3 repeats Model 1 using absolute total accruals, to check that the result does not depend on the Modified Jones adjustment. We also attempted to estimate a model using audit committee tenure, but the ISS data did not allow us to identify audit committee members reliably, so that model is omitted.
+```{r}
+stopifnot(nrow(reg_data) > 100, n_distinct(reg_data$fyear) > 1)
+
+controls <- "total_turnover + board_size + log_assets + roa + leverage + loss_firm + factor(fyear)"
+
+reg1 <- lm(as.formula(paste("abs_dacc ~ mean_tenure +", controls)), data = reg_data)
+reg2 <- lm(as.formula(paste("abs_dacc ~ pct_entrenched +", controls)), data = reg_data)
+reg4 <- lm(as.formula(paste("abs_tacc ~ mean_tenure +", controls)), data = reg_data)
+
+has_audit <- sum(!is.na(reg_data$audit_tenure)) > 100 &&
+  n_distinct(reg_data$fyear[!is.na(reg_data$audit_tenure)]) > 1
+
+if (has_audit) {
+  reg3 <- lm(as.formula(paste("abs_dacc ~ audit_tenure +", controls)), data = reg_data)
+}
+
+get_coefs <- function(model, label, vars) {
+  cf <- summary(model)$coefficients[vars, , drop = FALSE]
+  data.frame(Model = label, Variable = rownames(cf), cf, row.names = NULL)
+}
+
+reg_table <- bind_rows(
+  get_coefs(reg1, "(1) |DACC|, mean tenure",  c("mean_tenure", "total_turnover")),
+  get_coefs(reg2, "(2) |DACC|, % entrenched", c("pct_entrenched", "total_turnover")),
+  if (has_audit) get_coefs(reg3, "(3) |DACC|, audit tenure", c("audit_tenure", "total_turnover")),
+  get_coefs(reg4, "(4) |TACC|, mean tenure",  c("mean_tenure", "total_turnover"))
+)
+colnames(reg_table) <- c("Model", "Variable", "Estimate", "Std. Error", "t value", "p value")
+
+kable(reg_table, digits = 4,
+      caption = "Earnings quality, director tenure, and board turnover")
+
+nrow(reg_data)
+mean(reg_data$abs_dacc)
+sd(reg_data$mean_tenure)
+reg_table
+
+mean(reg_data$abs_dacc)
+sd(reg_data$mean_tenure)
+nrow(reg_data)
+-0.0005516081 * sd(reg_data$mean_tenure) / mean(reg_data$abs_dacc) * 100
+reg_table %>% select(Model, Variable, `p value`)
+
+```
+
+In Model 1, the coefficient on mean tenure is -0.00055 (t = -7.32, p < 0.001). A one-year increase in average board tenure is associated with a 0.00055 decrease in absolute discretionary accruals. This result does not support the weaker-monitor hypothesis. It is more consistent with the view that experienced directors improve oversight of financial reporting.
+
+Model 2 points the same way. The share of directors with fifteen or more years of service has a coefficient of -0.0150 (t = -7.87, p < 0.001). Moving from a board with no long-serving directors to one made up entirely of them is associated with a 0.015 decrease in absolute discretionary accruals. Even deep entrenchment, which should be most harmful under the monitoring hypothesis, is associated with higher earnings quality. The result is therefore not driven by moderate tenure alone.
+
+Model 3 uses absolute total accruals as the dependent variable and gives a coefficient of -0.00029 on mean tenure (t = -3.40, p < 0.001). The sign and significance match Model 1. The effect is about half the size, but it remains significant at the 1% level, so the finding does not depend on how discretionary accruals are estimated.
+
+Board turnover has a positive and significant coefficient in every model: 0.0160 in Model 1 (t = 7.42), 0.0163 in Model 2 (t = 7.63), and 0.0136 in Model 3 (t = 5.65), with p < 0.001 in all three. Boards that replace more directors have higher absolute accruals, independent of how long the remaining directors have served. This suggests that board instability, rather than long tenure, is associated with weaker earnings quality. One explanation is that new directors have less firm-specific knowledge. Another is that turnover follows reporting problems, so the relationship may run in the opposite direction.
+
+Taken together, the regressions do not support the claim that long-tenured boards monitor less effectively. Across both discretionary and total accruals, and across both average tenure and the share of long-serving directors, longer tenure is associated with higher earnings quality. The evidence is more consistent with the experience view, in which directors who have served longer understand the firm better and detect reporting problems more readily.
+
+Two caveats apply. Tenure is not randomly assigned, so better-run firms may simply retain their directors longer, and these results show association rather than causation. Absolute accruals also measure earnings management with noise.
+
+\newpage
+
+
+***Is the Relationship Non-Linear?***
+```{r}
+reg5 <- lm(abs_dacc ~ mean_tenure + I(mean_tenure^2) + total_turnover +
+             board_size + log_assets + roa + leverage + loss_firm +
+             factor(fyear), data = reg_data)
+
+quad <- summary(reg5)$coefficients[c("mean_tenure", "I(mean_tenure^2)"), ]
+kable(quad, digits = 4, caption = "Quadratic tenure specification")
+
+turning_point <- -coef(reg5)["mean_tenure"] / (2 * coef(reg5)["I(mean_tenure^2)"])
+turning_point
+range(reg_data$mean_tenure)
+```
+Table 2 shows that the linear tenure term is negative and the squared term is positive, and both are highly significant (t = -9.11 and t = 5.47, p < 0.001). This indicates a U-shaped relationship between board tenure and absolute discretionary accruals. Accruals fall as average tenure rises from low levels, reach a minimum at an average tenure of about 127 months (roughly 10.6 years), and then rise again. Because the turning point lies well inside the observed range of 0 to 258 months, the upturn at long tenures is a real feature of the data and not an artifact of extrapolation. Experience appears to improve earnings quality up to a point, after which the benefit fades, which is consistent with the monitoring hypothesis at very long tenures. For most boards in the sample, however, average tenure is below the turning point, so the overall relationship remains negative and the main conclusion of the linear models, which favours the experience view, is unchanged.
+
+\newpage
+
+***Tenure and Refreshment Together***
+```{r}
+reg6 <- lm(abs_dacc ~ mean_tenure * factor(refresh_group) + board_size +
+             log_assets + roa + leverage + loss_firm + factor(fyear),
+           data = reg_data)
+
+int_terms <- summary(reg6)$coefficients
+int_terms <- int_terms[grepl("mean_tenure", rownames(int_terms)), ]
+kable(int_terms, digits = 4, caption = "Tenure effect by board refreshment group")
+```
+Table 3 shows that the negative association between tenure and absolute discretionary accruals holds in every refreshment group, and it is strongest where boards are most static. For boards in the reference group, each additional unit of mean tenure is associated with lower absolute accruals (p = 0.0002). The slope is not significantly different for boards with moderate refreshment (p = 0.1055), but it is significantly steeper for boards with no turnover (p = 0.0265), where the combined slope is roughly twice as large. This pattern runs against the monitoring hypothesis, which would predict that long tenure becomes costly when a board is never refreshed. Instead, stable boards with long-serving directors report lower absolute accruals, which is consistent with the experience view and with our earlier linear results. One caution is that boards with no turnover are a selected group, so we interpret this as an association and not as evidence that refreshment itself causes weaker or stronger reporting quality.
+
+\newpage
+
+***Robustness: Industry-Adjusted Within-Firm Check***
+```{r}
+reg7 <- lm(abs_dacc ~ mean_tenure + total_turnover + board_size + log_assets +
+             roa + leverage + loss_firm + factor(fyear) + factor(sic2),
+           data = reg_data)
+
+summary(reg7)$coefficients[c("mean_tenure", "total_turnover"), ]
+```
+Adding two-digit SIC industry fixed effects checks whether the tenure result is driven by differences across industries, such as stable industries having both older boards and smaller accruals.
+
+---
+
+***Summary of Findings***
+
+This section asked whether boards with longer-serving directors monitor less effectively, using absolute discretionary accruals from the Modified Jones model as a proxy for earnings management. The monitoring hypothesis predicts that absolute accruals should rise with mean board tenure and with the share of directors serving fifteen years or longer. Our results show the opposite.
+
+Across 19,550 firm-years from 2007 to 2024, the coefficient on mean board tenure is negative and statistically significant (-0.00055, p < 0.001), and the share of directors with fifteen or more years of service shows the same pattern (-0.0150, p < 0.001). The result also holds when the dependent variable is absolute total accruals (-0.00029, p < 0.001), so it does not depend on the Modified Jones adjustment. In every specification, longer tenure is associated with higher earnings quality, not lower. These findings are more consistent with the experience view, in which directors who have served longer know the firm better and are better placed to detect and challenge questionable reporting.
+
+Board turnover behaves differently. It has a positive and significant coefficient in all three models (p < 0.001), meaning that boards replacing more directors report higher absolute accruals regardless of how long the remaining directors have served. This suggests that instability in board composition, rather than long tenure, is the factor linked to weaker earnings quality. It could reflect the loss of firm-specific knowledge when directors leave, or it could reflect reverse causality, where reporting problems trigger board changes.
+
+Overall, we find no evidence that long-tenured boards are weaker monitors of financial reporting. If anything, experience on the board is associated with better earnings quality, while frequent turnover is associated with worse.
+
+---
+
+\newpage
+
+***How are director tenure and board turnover related to earnings quality?***
+
+To evaluate how director tenure and board turnover relate to earnings quality, director-level data from ISS Directors for US firms are merged with firm fundamentals from Compustat. Each firm-year captures board experience through mean director tenure, the share of directors serving fifteen years or longer, and mean audit committee tenure, while board refreshment is tracked via incoming rates, departure rates, and total turnover. Earnings quality is measured using absolute total accruals scaled by lagged assets and absolute discretionary accruals from the two-digit SIC industry and fiscal year Modified Jones model (Dechow & Sloan, 1995). Since accruals reflect accounting adjustments that separate reported earnings from operating cash flows, larger accruals give managers more room to shift income across periods through judgmental estimates such as bad debt reserves, inventory valuation, or revenue timing (Dechow et al., 2010). Taking absolute values captures both income increasing and income decreasing manipulation and therefore higher absolute accruals indicate greater potential earnings management, more estimation noise, and lower earnings quality (Dechow et al., 2010).
+
+---
+
+***Main Results***
+
+***Earnings Quality Across Board Tenure Quartiles***
+
+```{r}
+table1 <- eq_panel %>%
+  group_by(tenure_quartile) %>%
+  summarise(
+    firm_years = n(),
+    avg_tenure = round(mean(mean_tenure, na.rm = TRUE), 2),
+    avg_turnover = round(mean(total_turnover, na.rm = TRUE) * 100, 2),
+    mean_abs_tacc = round(mean(abs_tacc, na.rm = TRUE), 4),
+    mean_abs_dacc = round(mean(abs_dacc, na.rm = TRUE), 4),
+    median_abs_dacc = round(median(abs_dacc, na.rm = TRUE), 4),
+    .groups = "drop"
+  )
+print(table1)
+```
+The table shows that as boards stay longer from 4.49 years in quartile 1 to 13.8 years in quartile 4 across 4,909 firm years each, board turnover drops from 18.6% to 9.14% and mean absolute total accruals fall from 0.0746 to 0.0641. This pattern shows that longer director tenure and lower board turnover are linked to smaller total accruals and higher earnings quality. 
+
+\newpage
+
+***Nonlinear U-shaped Tenure Curve Vs. Discretionary Accruals***
+
+```{r}
+binned_tenure <- eq_panel %>%
+  mutate(tenure_bin = ntile(mean_tenure, 20)) %>%
+  group_by(tenure_bin) %>%
+  summarise(
+    bin_tenure = mean(mean_tenure, na.rm = TRUE),
+    bin_abs_dacc = mean(abs_dacc, na.rm = TRUE),
+    se_dacc = sd(abs_dacc, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+p1 <- ggplot(binned_tenure, aes(x = bin_tenure, y = bin_abs_dacc)) +
+  geom_point(size = 2.5, color = "#1f4e78") +
+  geom_errorbar(aes(ymin = bin_abs_dacc - 1.96 * se_dacc,
+                    ymax = bin_abs_dacc + 1.96 * se_dacc),
+                width = 0.2, alpha = 0.5, color = "#1f4e78") +
+  geom_smooth(method = "lm", formula = y ~ poly(x, 2),
+              color = "#c0392b", fill = "#f5b7b1", alpha = 0.25) +
+  labs(
+    title = "Board Average Tenure and Discretionary Accruals",
+    subtitle = "Twenty equal-sized tenure bins with quadratic fit and 95% confidence band",
+    x = "Mean Board Tenure (Years)",
+    y = "Mean Absolute Discretionary Accruals (|DACC|)"
+  ) +
+  theme_minimal(base_size = 12)
+
+print(p1)
+```
+The plot shows that mean absolute discretionary accruals start near 0.068 for short tenured boards and drop down to around 0.041 near 12 to 15 years of average tenure before curving slightly back up to about 0.045 around 18 years. This pattern suggests newer boards with higher director turnover tend to have noisier discretionary accruals and lower earnings quality early on as new directors learn the business, while longer director tenure aligns with lower accruals and higher earnings quality up to a point before very long tenure may start to edge accruals up slightly and ease earnings quality as monitoring discipline softens.
+
+\newpage
+
+***Interaction Of Tenure Quartiles And Board Refreshment***
+
+```{r}
+refresh_summary <- eq_panel %>%
+  filter(!is.na(tenure_quartile), !is.na(refresh_group)) %>%
+  group_by(tenure_quartile, refresh_group) %>%
+  summarise(
+    mean_abs_dacc = mean(abs_dacc, na.rm = TRUE),
+    .groups = "drop"
+  )
+p2 <- ggplot(refresh_summary, aes(x = tenure_quartile, y = mean_abs_dacc,
+                                  color = refresh_group, group = refresh_group)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_color_brewer(palette = "Dark2") +
+  labs(
+    title = "Discretionary Accruals by Tenure Quartile and Board Refreshment",
+    subtitle = "Comparing stagnant, moderately refreshed, and high-turnover boards",
+    x = "Board Tenure Quartile",
+    y = "Mean Absolute Discretionary Accruals (|DACC|)",
+    color = "Refreshment Regime"
+  ) +
+  theme_minimal(base_size = 12)
+
+print(p2)
+```
+In the plot, mean absolute discretionary accruals drop from quartile 1 to quartile 4 across all three refreshment groups, with moderate refreshment at 0% to 15% staying lowest from about 0.049 down to 0.042 and high refreshment above 15% staying highest from near 0.063 down to around 0.051. This indicates that steady and moderate board turnover pairs best with longer director tenure to support higher earnings quality, whereas heavy turnover brings noisier accruals and lower earnings quality. 
+
+\newpage
+
+***Safe Multivariate Regressions (Dynamic Fixed Effects)***
+
+```{r}
+eq_panel <- eq_panel %>%
+  group_by(sic2, fyear) %>%
+  mutate(adj_abs_dacc = abs_dacc - mean(abs_dacc, na.rm = TRUE)) %>%
+  ungroup()
+model_df <- eq_panel %>%
+  filter(
+    !is.na(adj_abs_dacc),
+    !is.na(mean_tenure),
+    !is.na(total_turnover),
+    !is.na(log_assets),
+    !is.na(roa),
+    !is.na(leverage),
+    !is.na(loss_firm),
+    !is.na(board_size)
+  )
+model_m3 <- model_df %>% filter(is.finite(audit_tenure))
+
+cat("Rows in model_df:", nrow(model_df), "\n")
+cat("Rows in model_m3:", nrow(model_m3), "\n")
+
+models <- list()
+if (nrow(model_df) > 0) {
+  models$m1 <- tidy(lm(adj_abs_dacc ~ mean_tenure + total_turnover + log_assets + roa + leverage + loss_firm + board_size, data = model_df)) %>%
+    mutate(model = "Model 1: Linear")
+  models$m2 <- tidy(lm(adj_abs_dacc ~ mean_tenure + I(mean_tenure^2) + total_turnover + log_assets + roa + leverage + loss_firm + board_size, data = model_df)) %>%
+    mutate(model = "Model 2: Quadratic")
+}
+if (nrow(model_m3) > 0) {
+  models$m3 <- tidy(lm(adj_abs_dacc ~ audit_tenure + incoming_rate + departure_rate + log_assets + roa + leverage + loss_firm + board_size, data = model_m3)) %>%
+    mutate(model = "Model 3: Audit & Flow")
+}
+table2 <- bind_rows(models) %>%
+  mutate(across(c(estimate, std.error, statistic, p.value), ~ round(., 4)))
+print(table2)
+```
+Across 19550 firm years in this table, longer mean tenure has a negative link to industry adjusted discretionary accruals at -0.0006 in Model 1 and -0.0009 in Model 2, while total turnover has a positive link at 0.0171 in Model 1 and 0.0157 in Model 2, all significant at p < 0.001. Model 2 also shows a slight upward curve on squared mean tenure with t = 3.95 and p = 0.0001, confirming that longer director tenure improves earnings quality up to a point while higher board turnover lowers earnings quality even after controlling for firm size, profitability, leverage, loss status, and board size.
+
+---
+
+***Summary of Findings***
+
+Longer director tenure generally aligns with higher earnings quality up to a point, whereas higher board turnover links to lower earnings quality. As average director tenure lengthens and board turnover falls, accruals tend to shrink and earnings quality rises, though very long tenure shows a slight upward curve where accruals edge back up and earnings quality may soften slightly as monitoring discipline weakens. Also, moderate board turnover paired with longer tenure supports cleaner earnings quality, while heavy turnover brings noisier accruals and weaker earnings quality even after accounting for firm and board characteristics.
+
+---
+
+\newpage
+
+***How are Director Tenure and Board Turnover Related to Future Stock Returns?***
+
+This section examines how average director tenure and board turnover relate to subsequent stock returns. Longer-tenured boards may offer better advice through accumulated experience, or they may monitor less effectively if directors become too close to management. Board turnover can bring new perspectives, but it may also reduce continuity. Using director data from ISS, stock returns from CRSP, and firm fundamentals from Compustat, we relate firm-year board characteristics to 12-month stock returns in the following year.
+
+
+---
+
+***Main Results***
+
+```{r}
+# 12-month buy-and-hold return in year t + 1
+future_rets <- msf %>%
+  mutate(ret_year = year(date)) %>%
+  group_by(permno, ret_year) %>%
+  summarise(
+    ret_12m = prod(1 + ret, na.rm = TRUE) - 1,
+    n_months = sum(!is.na(ret)),
+    .groups = "drop"
+  ) %>%
+  filter(n_months >= 10)
+ccm <- link.table %>%
+  mutate(linkenddt = replace_na(linkenddt, as.Date("2025-12-31")))
+
+analysis_data <- eq_panel %>%
+  inner_join(ccm, by = "gvkey", relationship = "many-to-many") %>%
+  filter(
+    is.na(linkdt) | datadate >= linkdt,
+    is.na(linkenddt) | datadate <= linkenddt,
+    !is.na(permno)
+  ) %>%
+  mutate(next_year = fyear + 1L) %>%
+  left_join(future_rets, by = c("permno", "next_year" = "ret_year")) %>%
+  filter(!is.na(mean_tenure), !is.na(ret_12m)) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE)
+
+# Quintile sorts
+analysis_data <- analysis_data %>%
+  filter(!is.na(mean_tenure)) %>%
+  group_by(fyear) %>%
+  mutate(tenure_quintile = ntile(mean_tenure, 5)) %>%
+  ungroup()
+
+tenure_sorts <- analysis_data %>%
+  group_by(tenure_quintile) %>%
+  summarise(
+    n = n(),
+    mean_tenure = mean(mean_tenure),
+    mean_ret = mean(ret_12m),
+    mean_turnover = mean(total_turnover),
+    .groups = "drop"
+  )
+
+kable(tenure_sorts, digits = 3,
+      caption = "Future 12-month returns by average director tenure quintile")
+```
+Firms are sorted into quintiles each year rather than across the full sample. Sorting within year removes the influence of overall market conditions in any particular year and ensures that each quintile contains firms observed in the same period. The table shows a clear positive pattern. Firms in the lowest-tenure quintile (average tenure of about 4.2 years) earn a mean subsequent return of 14.3 percent, while firms in the highest-tenure quintile (average tenure of about 14.6 years) earn 16.3 percent. The difference between the bottom and top quintiles is roughly 2 percentage points. Intermediate quintiles show some variation but the largest gap appears between the extremes. At the same time, average turnover declines steadily from 18.0 percent in the lowest-tenure quintile to 8.0 percent in the highest-tenure quintile, indicating that longer-tenured boards also experience less turnover.
+\newpage
+```{r}
+# Plot
+ggplot(tenure_sorts, aes(x = factor(tenure_quintile), y = mean_ret)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Future Returns by Director Tenure Quintile",
+       x = "Tenure Quintile (1 = lowest)",
+       y = "Mean 12-month Return") +
+  theme_minimal()
+```
+The bar chart displays the same pattern visually. Mean subsequent returns are higher for boards with longer average tenure, with the clearest difference appearing between the lowest and highest quintiles. The middle quintiles are relatively close to one another, which is consistent with the table and suggests that most of the economic difference is concentrated at the ends of the distribution rather than increasing evenly across every quintile. The modest size of the difference (about two percentage points between the extremes) indicates that while longer tenure is associated with higher subsequent returns, the effect is not large in economic terms.
+\newpage
+```{r}
+binned <- analysis_data %>%
+  mutate(tenure_bin = ntile(mean_tenure, 20)) %>%
+  group_by(tenure_bin) %>%
+  summarise(
+    bin_tenure = mean(mean_tenure),
+    bin_ret = mean(ret_12m),
+    .groups = "drop"
+  )
+
+ggplot(binned, aes(x = bin_tenure, y = bin_ret)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(title = "Average Tenure and Subsequent Returns",
+       x = "Mean Board Tenure (Years)",
+       y = "Mean 12-month Return") +
+  theme_minimal()
+```
+The binned scatter plot shows the relationship more continuously. Mean subsequent returns generally rise with average board tenure, consistent with the quintile results. The upward slope is visible across most of the range, although individual bins show some noise around the fitted line.
+\newpage
+```{r}
+# Regression
+reg <- lm(ret_12m ~ mean_tenure + total_turnover + log_assets + roa + leverage + factor(fyear),
+          data = analysis_data)
+
+summary(reg)$coefficients[c("mean_tenure", "total_turnover", "log_assets", "roa", "leverage"), ]
+```
+The regression of subsequent returns on average tenure, total board turnover, firm controls, and year fixed effects shows a positive and statistically significant coefficient on average tenure (0.00208, p approximately 0.003). A one-year increase in average board tenure is associated with roughly 0.21 percentage points higher subsequent return. The coefficient on total turnover is positive but not significant. Log assets, return on assets, and leverage are not significant at conventional levels.
+
+
+---
+
+***Summary of Findings***
+
+Average director tenure shows a modest positive association with subsequent stock returns. Firms with longer-tenured boards earn slightly higher returns in the following year, both in quintile sorts and in a regression that controls for total board turnover, firm size, profitability, leverage, and year effects. The economic magnitude is small, and total board turnover is not significantly related to returns. The evidence is more consistent with an experience or advising role for longer-tenured directors than with strong concerns about entrenchment over this horizon. These results should be interpreted as associations rather than causal effects.
+
+---
+
+***Conclusion***
+
+Across ISS Directors, Compustat, and CRSP data, the evidence aligns more closely with the experience and advising view than with broad entrenchment concerns. Longer average director tenure generally supports higher earnings quality up to a point and shows a modest positive association with next-year stock returns, though extreme tenure can slightly curve accruals upward and ease earnings quality as monitoring discipline weakens. By contrast, higher board turnover consistently links to noisier accruals and weaker earnings quality while showing no clear relationship with future stock returns. Overall, steady board experience paired with moderate refreshment appears more constructive than frequent board churn, though all findings reflect associations rather than proven causation.
+
+---
+
+***References***
+
+Dechow, P., Ge, W., & Schrand, C. (2010). Understanding earnings quality: A review of the proxies, their determinants and their consequences. Journal of Accounting and Economics, 50(2–3), 344–401. https://doi.org/10.1016/j.jacceco.2010.09.001 
+
+
+Dechow, P. M., & Sloan, R. G. (1995). Detecting earnings management. The Accounting Review, 70(2), 193–225. https://doi.org/10.2308/tar-9505096112 
