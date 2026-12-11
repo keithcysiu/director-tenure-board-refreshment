@@ -22,3 +22,16 @@ Sample: ~19,500 firm-years across 17 fiscal years after filters.
 
 ## Main Findings
 
+Across ~19,550 US firm-years (2007–2024) from ISS Directors, Compustat, and CRSP:
+
+Earnings quality
+
+Longer director tenure is associated with better earnings quality (lower absolute discretionary and total accruals), not worse. A one-year increase in mean board tenure is linked to a 0.00055 decline in |DACC| (p < 0.001). The share of directors with ≥15 years of service shows the same pattern. Board turnover, by contrast, is positively associated with higher absolute accruals.A quadratic specification indicates a U-shaped relationship: accruals fall as tenure rises up to roughly 10.6 years, then edge up slightly at very long tenures. Most boards in the sample sit below this turning point, so the overall association remains negative. Results hold after industry fixed effects and other robustness checks. These findings favour the experience view over the weaker-monitor (entrenchment) hypothesis.
+
+Future stock returns
+
+Longer-tenured boards are associated with modestly higher subsequent 12-month returns. Firms in the highest tenure quintile (average ~14.6 years) earned a mean return of 16.3%, versus 14.3% for the lowest quintile (average ~4.2 years). In a regression controlling for turnover, size, profitability, leverage, and year fixed effects, one extra year of average tenure is linked to about 0.21 percentage points higher next-year return (p ≈ 0.003). Turnover itself is not significant.
+
+Overall
+
+The evidence aligns more closely with an experience and advising role for longer-serving directors than with broad concerns about entrenchment. Steady board experience paired with moderate refreshment appears more constructive than frequent turnover. All results are associations, not causal effects.
