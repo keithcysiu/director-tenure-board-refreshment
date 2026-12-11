@@ -21,14 +21,4 @@ Data were accessed via WRDS. Only analysis code and outputs are shared; raw lice
 Sample: ~19,500 firm-years across 17 fiscal years after filters.
 
 ## Main Findings
-(Insert key coefficient results, significance, and interpretation here once the full report is knitted. The analysis tests the weaker-monitor hypothesis against the experience view.)
 
-## Repository Contents
-- `index.html`: Knitted report (rename your .html output to this for GitHub Pages).
-- Analysis code (upload your .Rmd or .R scripts).
-- This README.
-
-## How to View
-After enabling GitHub Pages (Settings → Pages → Deploy from branch → main / root), the live report is available at `https://<your-username>.github.io/<this-repo-name>/`.
-
-Do not commit licensed WRDS/Compustat/CRSP data files.
