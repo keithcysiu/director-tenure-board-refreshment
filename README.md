@@ -16,7 +16,7 @@ Data were accessed via WRDS. Only analysis code and outputs are shared; raw lice
 - Estimated discretionary accruals using the Modified Jones model (industry-year regressions of total accruals on inverse lagged assets, change in revenue minus change in receivables, and scaled PPE). Absolute discretionary accruals proxy for lower earnings quality.
 - Linked board data to financials via CUSIP.
 - Winsorized continuous variables at 1%/99%.
-- Ran OLS regressions of |DACC| and |total accruals| on tenure measures, controlling for board turnover, board size, firm size, ROA, leverage, loss status, and fiscal-year fixed effects.
+- Ran OLS regressions of DACC and total accruals on tenure measures, controlling for board turnover, board size, firm size, ROA, leverage, loss status, and fiscal-year fixed effects.
 
 Sample: ~19,500 firm-years across 17 fiscal years after filters.
 
@@ -26,7 +26,7 @@ Across ~19,550 US firm-years (2007–2024) from ISS Directors, Compustat, and CR
 
 Earnings quality
 
-Longer director tenure is associated with better earnings quality (lower absolute discretionary and total accruals), not worse. A one-year increase in mean board tenure is linked to a 0.00055 decline in |DACC| (p < 0.001). The share of directors with ≥15 years of service shows the same pattern. Board turnover, by contrast, is positively associated with higher absolute accruals.A quadratic specification indicates a U-shaped relationship: accruals fall as tenure rises up to roughly 10.6 years, then edge up slightly at very long tenures. Most boards in the sample sit below this turning point, so the overall association remains negative. Results hold after industry fixed effects and other robustness checks. These findings favour the experience view over the weaker-monitor (entrenchment) hypothesis.
+Longer director tenure is associated with better earnings quality (lower absolute discretionary and total accruals), not worse. A one-year increase in mean board tenure is linked to a 0.00055 decline in DACC (p < 0.001). The share of directors with ≥15 years of service shows the same pattern. Board turnover, by contrast, is positively associated with higher absolute accruals.A quadratic specification indicates a U-shaped relationship: accruals fall as tenure rises up to roughly 10.6 years, then edge up slightly at very long tenures. Most boards in the sample sit below this turning point, so the overall association remains negative. Results hold after industry fixed effects and other robustness checks. These findings favour the experience view over the weaker-monitor (entrenchment) hypothesis.
 
 Future stock returns
 
